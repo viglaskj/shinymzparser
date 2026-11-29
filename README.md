@@ -37,7 +37,7 @@ install.packages(c(
 
 ### 3. Download `shinymzparser.R` and Launch
 
-Download `shinymzparser.R` from this repository (or clone the repo), set your working directory to the folder containing the file, and run:
+Download `app.R` from this repository (or clone the repo), set your working directory to the folder containing the file, and run:
 
 ```r
 shiny::runApp("shinymzparser.R")
