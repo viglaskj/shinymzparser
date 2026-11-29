@@ -1,4 +1,4 @@
-# shinyMZParseR
+# shinymzParseR
 
 An R Shiny app for parsing, cleaning, and analyzing LC-MS metabolomics and lipidomics data in **mzTab 2.0.0-M** format (including MS-DIAL exports).
 
