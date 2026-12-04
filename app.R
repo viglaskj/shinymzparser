@@ -19,7 +19,7 @@ library(httr2)
 options(shiny.maxRequestSize = 300 * 1024^2)
 
 # ==============================================================================
-# 1. CONSTANTS & DOMAIN CATALOGS
+# 1. CONSTANTS, DOMAIN CATALOGS & MSP/LIPID CLASSIFIER
 # ==============================================================================
 
 `%||%` <- function(a, b) if (!is.null(a)) a else b
@@ -47,6 +47,110 @@ LIPID_HEADGROUP_MAP <- c(
   "^DG\\b|^DAG\\b" = "Diacylglycerol",
   "^CE\\b"  = "Cholesterol ester"
 )
+
+canonicalize_metabolite_name <- function(raw_names, fallback_names = NULL) {
+  nm <- ifelse(!is.na(raw_names) & nzchar(trimws(raw_names)), as.character(raw_names), as.character(fallback_names %||% raw_names))
+  nm <- trimws(nm)
+  # Strip polarity tags & confidence prefixes
+  nm <- sub("\\s*\\[(POS|NEG|Single|POS\\+NEG)\\]$", "", nm, ignore.case = TRUE)
+  nm <- sub("^low score:\\s*", "", nm, ignore.case = TRUE)
+  # Strip trailing make.unique suffixes (_1, _2, .1) that are not lipid chain lengths (:1)
+  nm <- sub("([_\\.])\\d+$", "", nm)
+  # Strip trailing inline adduct annotations e.g. [M+H]+, [M-H]-, [M+NH4]+
+  nm <- sub("\\s*\\[M[+-][^\\]]+\\][+-]?$", "", nm, ignore.case = TRUE)
+  # Standardize common lipid headgroup aliases and separators
+  nm <- sub("^LysoPC\\b", "LPC", nm, ignore.case = TRUE)
+  nm <- sub("^LysoPE\\b", "LPE", nm, ignore.case = TRUE)
+  nm <- sub("^LysoPI\\b", "LPI", nm, ignore.case = TRUE)
+  nm <- sub("^LysoPS\\b", "LPS", nm, ignore.case = TRUE)
+  nm <- sub("^TAG\\b", "TG", nm, ignore.case = TRUE)
+  nm <- sub("^DAG\\b", "DG", nm, ignore.case = TRUE)
+  nm <- sub("^MAG\\b", "MG", nm, ignore.case = TRUE)
+  
+  is_lipid <- grepl("^(LPC|LPE|LPI|LPS|LPG|LPA|PC|PE|PS|PI|PG|PA|CL|SM|HexCer|GlcCer|GalCer|LacCer|Cer|TG|DG|MG|CE|CAR)\\b", nm, ignore.case = TRUE)
+  nm[is_lipid] <- gsub("[\\(\\)]", " ", nm[is_lipid])
+  nm[is_lipid] <- gsub("/", "_", nm[is_lipid], fixed = TRUE)
+  
+  # Normalize ALL-CAPS polar metabolite names (e.g., "CREATININE" -> "Creatinine") so case variants collapse
+  is_all_caps <- !is_lipid & grepl("[A-Z]", nm) & !grepl("[a-z]", nm) & nchar(nm) >= 4
+  nm[is_all_caps] <- paste0(toupper(substr(nm[is_all_caps], 1, 1)), tolower(substring(nm[is_all_caps], 2)))
+  
+  nm <- gsub("\\s+", " ", trimws(nm))
+  nm
+}
+
+classify_chemical_feature <- function(met_names, ontology_vals = NULL) {
+  n <- length(met_names)
+  out_class <- rep(NA_character_, n)
+  out_super <- rep(NA_character_, n)
+  
+  if (!is.null(ontology_vals)) {
+    ont <- trimws(as.character(ontology_vals))
+    valid_ont <- !is.na(ont) & !(tolower(ont) %in% c("", "null", "none", "nan", "na", "unknown"))
+    out_class[valid_ont] <- ont[valid_ont]
+  }
+  
+  for (i in seq_len(n)) {
+    nm_clean <- trimws(sub("^low score:\\s*", "", sub("\\s*\\[(POS|NEG|Single|POS\\+NEG)\\]$", "", met_names[i]), ignore.case = TRUE))
+    
+    if (grepl("^Unknown_", nm_clean, ignore.case = TRUE)) {
+      out_class[i] <- "Unidentified / Unknown"
+      out_super[i] <- "Unknown"
+      next
+    }
+    
+    cls <- out_class[i]
+    if (is.na(cls)) {
+      cls <- dplyr::case_when(
+        grepl("^(LPC|LysoPC)\\b", nm_clean, ignore.case = TRUE)                  ~ "Lysophosphatidylcholine (LPC)",
+        grepl("^(LPE|LysoPE)\\b", nm_clean, ignore.case = TRUE)                  ~ "Lysophosphatidylethanolamine (LPE)",
+        grepl("^(LPI|LPS|LPG|LPA)\\b", nm_clean, ignore.case = TRUE)             ~ "Other Lysophospholipids",
+        grepl("^PC\\s*[OP]-", nm_clean, ignore.case = TRUE)                      ~ "Ether Phosphatidylcholine (PC-O/P)",
+        grepl("^PE\\s*[OP]-", nm_clean, ignore.case = TRUE)                      ~ "Plasmalogen / Ether PE (PE-O/P)",
+        grepl("^PC\\b", nm_clean, ignore.case = TRUE)                            ~ "Phosphatidylcholine (PC)",
+        grepl("^PE\\b", nm_clean, ignore.case = TRUE)                            ~ "Phosphatidylethanolamine (PE)",
+        grepl("^PS\\b", nm_clean, ignore.case = TRUE)                            ~ "Phosphatidylserine (PS)",
+        grepl("^PI\\b", nm_clean, ignore.case = TRUE)                            ~ "Phosphatidylinositol (PI)",
+        grepl("^PG\\b", nm_clean, ignore.case = TRUE)                            ~ "Phosphatidylglycerol (PG)",
+        grepl("^PA\\b", nm_clean, ignore.case = TRUE)                            ~ "Phosphatidic Acid (PA)",
+        grepl("^CL\\b|Cardiolipin", nm_clean, ignore.case = TRUE)                ~ "Cardiolipin (CL)",
+        grepl("^SM\\b|Sphingomyelin", nm_clean, ignore.case = TRUE)              ~ "Sphingomyelin (SM)",
+        grepl("^(HexCer|GlcCer|GalCer|LacCer)\\b", nm_clean, ignore.case = TRUE) ~ "Glycosphingolipids (HexCer)",
+        grepl("^Cer\\b|Ceramide", nm_clean, ignore.case = TRUE)                  ~ "Ceramides (Cer)",
+        grepl("Sphingosine|Sphinganine|S1P", nm_clean, ignore.case = TRUE)       ~ "Sphingoid Bases",
+        grepl("^(TG|TAG)\\b", nm_clean, ignore.case = TRUE)                      ~ "Triacylglycerols (TG)",
+        grepl("^(DG|DAG)\\b", nm_clean, ignore.case = TRUE)                      ~ "Diacylglycerols (DG)",
+        grepl("^(MG|MAG)\\b", nm_clean, ignore.case = TRUE)                      ~ "Monoacylglycerols (MG)",
+        grepl("^CE\\b|Cholesteryl", nm_clean, ignore.case = TRUE)                ~ "Cholesteryl Esters (CE)",
+        grepl("^CAR\\b|carnitine", nm_clean, ignore.case = TRUE)                 ~ "Acylcarnitines (CAR)",
+        grepl("^FA\\b|\\b(palmitic|oleic|linoleic|arachidonic|docosahexaenoic|eicosapentaenoic|stearic|myristic)\\s+acid\\b", nm_clean, ignore.case = TRUE) ~ "Free Fatty Acids (FA)",
+        grepl("cholic|deoxycholic|chenodeoxycholic|ursodeoxycholic|lithocholic|bile", nm_clean, ignore.case = TRUE) ~ "Bile Acids & Derivatives",
+        grepl("cortisol|corticosterone|testosterone|progesterone|estradiol|cholesterol|sterol", nm_clean, ignore.case = TRUE) ~ "Steroids & Sterols",
+        grepl("anandamide|amide|ethanolamine$", nm_clean, ignore.case = TRUE)    ~ "Endocannabinoids & Fatty Amides",
+        grepl("\\b(glycine|alanine|valine|leucine|isoleucine|proline|phenylalanine|tyrosine|tryptophan|serine|threonine|cysteine|methionine|asparagine|glutamine|aspartate|glutamate|lysine|arginine|histidine|taurine|creatine|creatinine|citrulline|ornithine|kynurenine)\\b", nm_clean, ignore.case = TRUE) ~ "Amino Acids & Related",
+        grepl("\\b(citric|malic|succinic|fumaric|pyruvic|lactic|ketoglutaric|aconitic|isocitric)\\s+acid\\b|lactate|pyruvate|succinate|citrate|malate", nm_clean, ignore.case = TRUE) ~ "TCA & Organic Acids",
+        grepl("adenosine|guanosine|inosine|uridine|cytidine|xanthine|hypoxanthine|uric acid|AMP|ADP|ATP|GMP|NAD|caffeine|theophylline|theobromine", nm_clean, ignore.case = TRUE) ~ "Nucleotides, Purines & Xanthines",
+        grepl("glucose|fructose|galactose|sucrose|lactose|maltose|ribose|mannose|hexose", nm_clean, ignore.case = TRUE) ~ "Carbohydrates",
+        TRUE ~ "Other Annotated Metabolites"
+      )
+    }
+    
+    sup <- dplyr::case_when(
+      grepl("Phosphatidyl|Lysophosphatidyl|Lysophospholipid|Ether|Plasmalogen|Phosphatidic|Cardiolipin", cls, ignore.case = TRUE) ~ "Glycerophospholipids",
+      grepl("Sphingomyelin|Ceramide|Sphingoid|Glycosphingolipid", cls, ignore.case = TRUE) ~ "Sphingolipids",
+      grepl("acylglycerol", cls, ignore.case = TRUE) ~ "Glycerolipids",
+      grepl("Cholesteryl|Steroid|Bile Acid", cls, ignore.case = TRUE) ~ "Sterol Lipids",
+      grepl("Fatty Acid|Acylcarnitine|Endocannabinoid", cls, ignore.case = TRUE) ~ "Fatty Acyls",
+      cls == "Unidentified / Unknown" ~ "Unknown",
+      TRUE ~ "Polar & Primary Metabolites"
+    )
+    
+    out_class[i] <- cls
+    out_super[i] <- sup
+  }
+  
+  tibble(Chemical_Class = out_class, Chemical_Superclass = out_super)
+}
 
 LLM_MODEL_CATALOG <- list(
   "Google Gemini" = c(
@@ -212,11 +316,13 @@ parse_mztab_matrix <- function(filepath, ion_mode_label = NULL) {
   rel_col    <- grep("^reliability$", colnames(df_sml), ignore.case = TRUE, value = TRUE)[1]
   spec_col   <- grep("opt_global_spectrum_matched", colnames(df_sml), ignore.case = TRUE, value = TRUE)[1]
   ms2_col    <- grep("opt_global_ms2_presence", colnames(df_sml), ignore.case = TRUE, value = TRUE)[1]
+  ont_col    <- grep("opt_global_ontology|opt_global_compound_class|ontology", colnames(df_sml), ignore.case = TRUE, value = TRUE)[1]
   
   raw_col_vals <- first_pipe(df_sml[[name_col]])
   raw_db_vals  <- if (!is.na(db_col)) first_pipe(df_sml[[db_col]]) else rep(NA_character_, n_rows)
   mz_vals      <- if (!is.na(mz_col)) suppressWarnings(as.numeric(first_pipe(df_sml[[mz_col]]))) else rep(0.0, n_rows)
   rt_vals      <- if (!is.na(rt_col)) suppressWarnings(as.numeric(first_pipe(df_sml[[rt_col]]))) / 60.0 else rep(0.0, n_rows)
+  ont_vals     <- if (!is.na(ont_col)) first_pipe(df_sml[[ont_col]]) else NULL
   
   rel_vals  <- if (!is.na(rel_col)) trimws(as.character(df_sml[[rel_col]])) else rep(NA_character_, n_rows)
   spec_vals <- if (!is.na(spec_col)) tolower(trimws(as.character(df_sml[[spec_col]]))) == "true" else rep(NA, n_rows)
@@ -243,6 +349,8 @@ parse_mztab_matrix <- function(filepath, ion_mode_label = NULL) {
   raw_names_vec <- ifelse(is_unk, NA_character_, clean_names)
   mz_suffix <- ifelse(!is.na(mz_vals) & mz_vals > 0, sprintf("_mz%.4f", mz_vals), "")
   clean_names <- ifelse(is_unk, paste0("Unknown_SML", sml_ids, mz_suffix), clean_names)
+  
+  class_df <- classify_chemical_feature(clean_names, ont_vals)
   
   is_ref_matched <- case_when(
     !is.na(spec_vals) ~ spec_vals,
@@ -345,6 +453,8 @@ parse_mztab_matrix <- function(filepath, ion_mode_label = NULL) {
     Database_ID          = ifelse(is.na(raw_db_vals), "N/A", raw_db_vals),
     Metabolite_Name      = make.unique(clean_names, sep = "_"),
     RawName              = raw_names_vec,
+    Chemical_Superclass  = class_df$Chemical_Superclass,
+    Chemical_Class       = class_df$Chemical_Class,
     Reliability_Code     = ifelse(is.na(rel_vals), "N/A", rel_vals),
     ID_Confidence_Level  = id_conf_level,
     Is_Reference_Matched = is_ref_matched,
@@ -355,7 +465,8 @@ parse_mztab_matrix <- function(filepath, ion_mode_label = NULL) {
     mz                   = round(mz_vals, 4),
     RT_min               = round(rt_vals, 3),
     ID_Score             = round(score_vec, 3),
-    SN_Ratio             = sn_vec
+    SN_Ratio             = sn_vec,
+    Collapsed_Count      = 1L
   )
   
   list(meta_df = meta_df, abund_mat = abund_mat, assay_meta = bind_rows(assay_meta_list))
@@ -1370,6 +1481,7 @@ ui <- page_navbar(
         border-radius: 0.5rem;
         border: 1px solid var(--mzp-border-subtle);
         display: inline-flex;
+        flex-wrap: wrap;
         margin-bottom: 12px;
       }
       .nav-pills .nav-link { font-size: 0.83rem; font-weight: 600; color: var(--mzp-muted); border-radius: 0.38rem; padding: 0.4rem 0.88rem; }
@@ -1485,6 +1597,13 @@ ui <- page_navbar(
         checkboxInput("require_ms2", "Require MS2 Spectrum (opt_global_ms2_presence)", value = FALSE),
         checkboxInput("exclude_zero", "Drop All-Zero Peak Area Features", value = TRUE),
         hr(),
+        div(class = "section-kicker", "Canonical Metabolite Aggregation"),
+        checkboxInput("collapse_redundant", "Collapse Redundant Spectra / Adducts (Sum Peak Areas & Drop Unknowns)", value = FALSE),
+        conditionalPanel(
+          condition = "input.collapse_redundant == true",
+          checkboxInput("collapse_across_polarities", "Merge POS & NEG Polarities per Canonical Name", value = FALSE)
+        ),
+        hr(),
         div(class = "section-kicker", "Imputation & Scaling"),
         selectInput("zero_handling", "Missing / Zero Peak Area Imputation",
                     choices = c("Half-minimum imputation" = "halfmin", "Pseudocount (+1)" = "pseudo", "Keep as 0" = "zero")),
@@ -1535,7 +1654,7 @@ ui <- page_navbar(
         )
       ),
       card(
-        card_header("Feature-Level Quality & MS-DIAL Confidence Metrics"),
+        card_header("Feature-Level Quality, Chemical Class & MS-DIAL Confidence Metrics"),
         DTOutput("qc_table_dt")
       )
     )
@@ -1690,6 +1809,89 @@ ui <- page_navbar(
               plotLayoutUI("volc_lay", default_title_size = 15, default_axis_size = 12, default_theme = "minimal", default_legend = "right"),
               plotExportUI("export_volcano", "Export Volcano Figure")
             )
+          )
+        ),
+        
+        nav_panel(
+          "Class & Group Analysis",
+          card(
+            card_header("Lipid / Metabolite Class Pool Distribution & Statistical Comparison"),
+            div(class = "transparent-plot-checker", withSpinner(plotOutput("class_group_plot", height = "620px")))
+          ),
+          accordion(
+            class = "plot-studio-accordion",
+            open = "Customize Lipid / Metabolite Class Plot, Statistics & Export Figure",
+            accordion_panel(
+              "Customize Lipid / Metabolite Class Plot, Statistics & Export Figure",
+              icon = icon("sliders-h"),
+              layout_columns(
+                col_widths = c(4, 4, 4),
+                selectInput("cls_level", "Classification Hierarchy:",
+                            choices = c("Detailed Class (e.g., PC, PE, SM, TG)" = "Chemical_Class",
+                                        "Superclass (e.g., Glycerophospholipids)" = "Chemical_Superclass")),
+                selectInput("cls_plot_type", "Visualization Mode:",
+                            choices = c("Class Replicates & Stats (Faceted)" = "rep_facet",
+                                        "Class Log2FC Dot & Range Plot" = "fc_forest",
+                                        "Differential Hit Composition (Up/Down)" = "hit_stack"),
+                            selected = "rep_facet"),
+                selectInput("cls_agg_fun", "Sample Class Pool Aggregation:",
+                            choices = c("Sum of Peak Areas (Total Pool)" = "sum",
+                                        "Mean Peak Area" = "mean",
+                                        "Median Peak Area" = "median"))
+              ),
+              conditionalPanel(
+                condition = "input.cls_plot_type == 'rep_facet'",
+                layout_columns(
+                  col_widths = c(6, 3, 3),
+                  selectizeInput("cls_selected_classes", "Select Class(es) to Display:", choices = NULL, multiple = TRUE, options = list(maxItems = 12)),
+                  selectInput("cls_scale_mode", "Class Pool Scale:",
+                              choices = c("Log2 Class Pool" = "log2", "Log10 Class Pool" = "log10", "Raw Peak Area Sum" = "raw")),
+                  selectInput("cls_geom_style", "Summary Layer:",
+                              choices = c("Boxplot + Replicates" = "boxplot",
+                                          "Mean ± SD Bar + Replicates" = "bar_sd",
+                                          "Mean ± SEM Bar + Replicates" = "bar_sem",
+                                          "Replicates + Mean Crossbar" = "points_only"),
+                              selected = "boxplot")
+                ),
+                layout_columns(
+                  col_widths = c(3, 3, 3, 3),
+                  checkboxInput("cls_show_stats", "Show Statistical Difference in Plot", value = TRUE),
+                  selectInput("cls_stat_method", "In-Plot Statistical Test:",
+                              choices = c("Pairwise Welch's t-test" = "ttest",
+                                          "Pairwise Wilcoxon Rank-Sum" = "wilcox",
+                                          "Global One-Way ANOVA" = "anova",
+                                          "Global Kruskal-Wallis" = "kruskal")),
+                  selectInput("cls_stat_display", "P-Value Annotation Format:",
+                              choices = c("Stars (*, **, ***, ns)" = "stars",
+                                          "Exact Adjusted P-value" = "pval",
+                                          "Both (Stars + P-value)" = "both")),
+                  checkboxInput("cls_only_sig", "Hide Non-Significant Brackets (ns)", value = TRUE)
+                )
+              ),
+              layout_columns(
+                col_widths = c(3, 2, 2, 2, 3),
+                selectInput("cls_palette", "Group Palette", choices = c("Set1", "Dark2", "Set2", "Paired", "Viridis", "Okabe-Ito")),
+                sliderInput("cls_pt_size", "Marker Size", min = 1.5, max = 9, value = 3.4, step = 0.2),
+                numericInput("cls_facet_ncol", "Facet Columns", value = 3, min = 1, max = 6, step = 1),
+                numericInput("cls_x_angle", "X-Label Angle", value = 30, min = 0, max = 90, step = 15),
+                div(
+                  style = "display:flex; gap:14px; flex-wrap:wrap; padding-top:26px;",
+                  checkboxInput("cls_exclude_unk", "Exclude Unknowns", value = TRUE),
+                  checkboxInput("cls_free_y", "Free Y Scales", value = TRUE),
+                  checkboxInput("cls_show_labels", "Label Samples", value = FALSE)
+                )
+              ),
+              plotLayoutUI("cls_lay", default_title_size = 15, default_axis_size = 12, default_theme = "minimal", default_legend = "top"),
+              plotExportUI("export_class_plot", "Export Class / Lipid Group Figure")
+            )
+          ),
+          card(
+            card_header(
+              div(style = "display:flex; justify-content:space-between; align-items:center;",
+                  span("Class-Level Differential Statistics Table (Aggregated Sample Pools)"),
+                  downloadButton("download_class_stats_csv", "Export Class CSV", class = "btn-outline-primary btn-sm"))
+            ),
+            DTOutput("class_stats_dt")
           )
         ),
         
@@ -2094,6 +2296,7 @@ server <- function(input, output, session) {
     conf_lvls <- c(rep("Ref. matched", 13), rep("Low score", 4), rep("Unknown", 3))
     is_ref    <- conf_lvls == "Ref. matched"
     rel_codes <- case_when(conf_lvls == "Ref. matched" ~ "430", conf_lvls == "Low score" ~ "530", TRUE ~ "999")
+    class_df  <- classify_chemical_feature(mets)
     
     rv$raw_abund <- mat
     rv$raw_meta <- tibble(
@@ -2103,6 +2306,8 @@ server <- function(input, output, session) {
       Database_ID          = ifelse(conf_lvls == "Unknown", "N/A", paste0("DB:", 1000 + seq_len(n_f))),
       Metabolite_Name      = mets,
       RawName              = ifelse(conf_lvls == "Unknown", NA_character_, sub("\\s*\\[(POS|NEG)\\]$", "", mets)),
+      Chemical_Superclass  = class_df$Chemical_Superclass,
+      Chemical_Class       = class_df$Chemical_Class,
       Reliability_Code     = rel_codes,
       ID_Confidence_Level  = conf_lvls,
       Is_Reference_Matched = is_ref,
@@ -2113,7 +2318,8 @@ server <- function(input, output, session) {
       mz                   = round(runif(n_f, 200, 900), 4),
       RT_min               = round(runif(n_f, 1.0, 15.0), 2),
       ID_Score             = round(case_when(conf_lvls == "Ref. matched" ~ runif(n_f, 1.60, 1.98), conf_lvls == "Low score" ~ runif(n_f, 0.85, 1.45), TRUE ~ 0.0), 3),
-      SN_Ratio             = compute_matrix_sn_ratio(mat, "Blank_1", samples[-1])
+      SN_Ratio             = compute_matrix_sn_ratio(mat, "Blank_1", samples[-1]),
+      Collapsed_Count      = 1L
     )
     smap <- build_initial_sample_mapping(samples, tibble())
     smap$Batch <- c(rep("Batch_1", 6), rep("Batch_2", 6))
@@ -2251,6 +2457,71 @@ server <- function(input, output, session) {
       meta <- meta[nz, , drop = FALSE]
     }
     
+    if (isTRUE(input$collapse_redundant) && nrow(mat) > 0) {
+      is_known <- !(meta$ID_Confidence_Level %in% c("Unknown", "Unidentified / Unknown")) &
+        !is.na(meta$RawName) &
+        !(tolower(trimws(as.character(meta$RawName))) %in% c("", "null", "none", "nan", "na", "unknown")) &
+        !grepl("^Unknown_", meta$Metabolite_Name, ignore.case = TRUE)
+      
+      mat  <- mat[is_known, , drop = FALSE]
+      meta <- meta[is_known, , drop = FALSE]
+      req(nrow(mat) > 0)
+      
+      canon_nm <- canonicalize_metabolite_name(meta$RawName, meta$Metabolite_Name)
+      merge_pol <- isTRUE(input$collapse_across_polarities)
+      
+      group_key <- if (merge_pol) {
+        canon_nm
+      } else {
+        paste0(canon_nm, " [", meta$Ion_Mode, "]")
+      }
+      
+      mat_clean <- mat
+      mat_clean[is.na(mat_clean)] <- 0.0
+      summed_mat <- rowsum(mat_clean, group = group_key, reorder = FALSE)
+      
+      meta <- meta %>%
+        mutate(
+          .grp_key   = group_key,
+          .canon_nm  = canon_nm,
+          .conf_rank = ifelse(Is_Reference_Matched, 1L, 2L)
+        )
+      
+      collapsed_meta <- meta %>%
+        arrange(.conf_rank, desc(ID_Score), desc(SN_Ratio)) %>%
+        group_by(.grp_key) %>%
+        summarise(
+          Feature_ID           = dplyr::first(Feature_ID),
+          Ion_Mode             = if (dplyr::n_distinct(Ion_Mode) > 1) "POS+NEG" else dplyr::first(Ion_Mode),
+          Database             = paste(unique(Database[Database != "N/A"]), collapse = "; ") %>% { ifelse(. == "", "N/A", .) },
+          Database_ID          = dplyr::first(Database_ID),
+          Metabolite_Name      = dplyr::first(.grp_key),
+          RawName              = dplyr::first(.canon_nm),
+          Chemical_Superclass  = dplyr::first(Chemical_Superclass),
+          Chemical_Class       = dplyr::first(Chemical_Class),
+          Reliability_Code     = dplyr::first(Reliability_Code),
+          ID_Confidence_Level  = dplyr::first(ID_Confidence_Level),
+          Is_Reference_Matched = any(Is_Reference_Matched, na.rm = TRUE),
+          MS2_Present          = any(MS2_Present, na.rm = TRUE),
+          Formula              = dplyr::first(na.omit(Formula)) %||% NA_character_,
+          InChIKey             = dplyr::first(na.omit(InChIKey)) %||% NA_character_,
+          Adduct               = paste(unique(na.omit(Adduct)), collapse = "; ") %>% { ifelse(. == "", NA_character_, .) },
+          mz                   = dplyr::first(mz),
+          RT_min               = round(mean(RT_min, na.rm = TRUE), 3),
+          ID_Score             = max(ID_Score, na.rm = TRUE),
+          SN_Ratio             = max(SN_Ratio, na.rm = TRUE),
+          Collapsed_Count      = dplyr::n(),
+          .groups              = "drop"
+        )
+      
+      collapsed_meta <- collapsed_meta[match(rownames(summed_mat), collapsed_meta$.grp_key), , drop = FALSE]
+      collapsed_meta$.grp_key <- NULL
+      rownames(summed_mat) <- collapsed_meta$Feature_ID
+      
+      mat  <- summed_mat
+      meta <- collapsed_meta
+    }
+    
     req(nrow(mat) > 0)
     raw_mat_sub <- mat
     
@@ -2361,7 +2632,8 @@ server <- function(input, output, session) {
     bio_cols <- fd$smap$Custom_Sample_Name[fd$smap$Sample_Type == "Sample"]
     
     df <- fd$meta %>% select(
-      Feature_ID, Ion_Mode, Database, Metabolite_Name,
+      Feature_ID, Ion_Mode, Database, Metabolite_Name, Collapsed_Count,
+      Chemical_Superclass, Chemical_Class,
       ID_Confidence_Level, Is_Reference_Matched, MS2_Present,
       ID_Score, SN_Ratio
     )
@@ -2413,7 +2685,8 @@ server <- function(input, output, session) {
                 line = list(color = col_cut, dash = "dash", width = 2)))
     } else list()
     
-    plot_ly(qdf, x = ~QC_CV_Percent, color = ~Ion_Mode, colors = c("POS" = col_pos, "NEG" = col_neg, "Single" = col_pos),
+    plot_ly(qdf, x = ~QC_CV_Percent, color = ~Ion_Mode,
+            colors = c("POS" = col_pos, "NEG" = col_neg, "Single" = col_pos, "POS+NEG" = "#15803D"),
             type = "histogram", nbinsx = 35, alpha = 0.85) %>%
       layout(
         title = list(text = t_txt, font = list(size = f_sz * 1.2)),
@@ -2739,6 +3012,23 @@ server <- function(input, output, session) {
   })
   
   # ============================================================================
+  # SHARED HELPER FOR IN-PLOT SIGNIFICANCE BADGES
+  # ============================================================================
+  format_stat_badge <- function(padj, disp_mode) {
+    stars <- case_when(
+      is.na(padj)  ~ "ns",
+      padj < 0.001 ~ "***",
+      padj < 0.01  ~ "**",
+      padj < 0.05  ~ "*",
+      TRUE         ~ "ns"
+    )
+    p_str <- ifelse(is.na(padj), "NA", ifelse(padj < 0.001, sprintf("p=%.2e", padj), sprintf("p=%.3f", padj)))
+    if (disp_mode == "stars") stars
+    else if (disp_mode == "pval") p_str
+    else sprintf("%s (%s)", stars, p_str)
+  }
+  
+  # ============================================================================
   # PAGE 4 PLOT 1: VOLCANO PLOT
   # ============================================================================
   volcano_plot_obj <- reactive({
@@ -2802,22 +3092,391 @@ server <- function(input, output, session) {
                    bg_reactive = reactive(resolve_bg_color(input, "volc_lay")))
   
   # ============================================================================
-  # PAGE 4 PLOT 2: GROUP REPLICATES & IN-PLOT STATISTICAL SIGNIFICANCE
+  # PAGE 4 TAB 2: LIPID / METABOLITE CLASS AGGREGATION & FACETED REPLICATE PLOTS
   # ============================================================================
-  format_stat_badge <- function(padj, disp_mode) {
-    stars <- case_when(
-      is.na(padj)  ~ "ns",
-      padj < 0.001 ~ "***",
-      padj < 0.01  ~ "**",
-      padj < 0.05  ~ "*",
-      TRUE         ~ "ns"
+  class_analysis_res <- reactive({
+    fd <- filtered_data()
+    sc <- stats_filtered_cohort()
+    req(input$grp_case, input$grp_ctrl)
+    
+    lvl_col <- input$cls_level %||% "Chemical_Class"
+    meta <- fd$meta
+    if (!(lvl_col %in% colnames(meta))) {
+      cls_tbl <- classify_chemical_feature(meta$Metabolite_Name)
+      meta <- bind_cols(meta, cls_tbl)
+    }
+    
+    if (isTRUE(input$cls_exclude_unk)) {
+      meta <- meta %>% filter(!(Chemical_Class %in% c("Unidentified / Unknown", "Unknown")))
+    }
+    req(nrow(meta) > 0)
+    
+    bio_s <- sc$smeta
+    raw_sub <- sc$raw_mat[meta$Feature_ID, bio_s$Custom_Sample_Name, drop = FALSE]
+    classes <- unique(meta[[lvl_col]])
+    agg_fun <- input$cls_agg_fun %||% "sum"
+    
+    cls_raw_mat <- sapply(classes, function(cl) {
+      fids <- meta$Feature_ID[meta[[lvl_col]] == cl]
+      sub_m <- raw_sub[fids, , drop = FALSE]
+      if (agg_fun == "mean") colMeans(sub_m, na.rm = TRUE)
+      else if (agg_fun == "median") apply(sub_m, 2, median, na.rm = TRUE)
+      else colSums(sub_m, na.rm = TRUE)
+    })
+    if (!is.matrix(cls_raw_mat)) cls_raw_mat <- matrix(cls_raw_mat, nrow = nrow(bio_s))
+    cls_raw_mat <- t(cls_raw_mat)
+    rownames(cls_raw_mat) <- classes
+    colnames(cls_raw_mat) <- bio_s$Custom_Sample_Name
+    
+    cls_log2_mat  <- log2(pmax(cls_raw_mat, 1e-6))
+    cls_log10_mat <- log10(pmax(cls_raw_mat, 1e-6))
+    
+    g1 <- which(bio_s$Contrast_Stratum == input$grp_case)
+    g2 <- which(bio_s$Contrast_Stratum == input$grp_ctrl)
+    
+    stat_rows <- lapply(classes, function(cl) {
+      n_feat <- sum(meta[[lvl_col]] == cl)
+      v1 <- cls_log2_mat[cl, g1]
+      v2 <- cls_log2_mat[cl, g2]
+      l2fc <- mean(v1, na.rm = TRUE) - mean(v2, na.rm = TRUE)
+      pval <- if (length(g1) >= 2 && length(g2) >= 2) {
+        tryCatch({
+          if ((input$stat_test %||% "ttest") == "wilcox") wilcox.test(v1, v2)$p.value
+          else t.test(v1, v2)$p.value
+        }, error = function(e) 1.0)
+      } else NA_real_
+      
+      tibble(
+        Class_Group   = cl,
+        Feature_Count = n_feat,
+        Comparison    = sprintf("%s vs %s", input$grp_case, input$grp_ctrl),
+        Log2_FC       = round(l2fc, 4),
+        Fold_Change   = round(2^l2fc, 3),
+        p_value       = ifelse(is.na(pval), 1.0, pval)
+      )
+    }) %>% bind_rows() %>%
+      mutate(
+        FDR = p.adjust(p_value, method = input$pval_adj %||% "BH"),
+        Sig_Label = case_when(FDR < 0.001 ~ "***", FDR < 0.01 ~ "**", FDR < 0.05 ~ "*", TRUE ~ "")
+      ) %>%
+      arrange(FDR, desc(abs(Log2_FC)))
+    
+    list(
+      stats     = stat_rows,
+      log2_mat  = cls_log2_mat,
+      log10_mat = cls_log10_mat,
+      raw_mat   = cls_raw_mat,
+      smeta     = bio_s,
+      meta      = meta
     )
-    p_str <- ifelse(is.na(padj), "NA", ifelse(padj < 0.001, sprintf("p=%.2e", padj), sprintf("p=%.3f", padj)))
-    if (disp_mode == "stars") stars
-    else if (disp_mode == "pval") p_str
-    else sprintf("%s (%s)", stars, p_str)
-  }
+  })
   
+  observe({
+    ca <- tryCatch(class_analysis_res(), error = function(e) NULL)
+    req(ca)
+    all_cls <- ca$stats$Class_Group
+    cur_sel <- isolate(input$cls_selected_classes)
+    valid_sel <- intersect(cur_sel %||% character(0), all_cls)
+    if (length(valid_sel) == 0 && length(all_cls) > 0) {
+      valid_sel <- head(all_cls, min(6, length(all_cls)))
+    }
+    updateSelectizeInput(session, "cls_selected_classes", choices = all_cls, selected = valid_sel, server = TRUE)
+  })
+  
+  class_group_plot_obj <- reactive({
+    ca <- class_analysis_res()
+    st <- ca$stats
+    ptype <- input$cls_plot_type %||% "rep_facet"
+    pt_sz <- input$cls_pt_size %||% 3.4
+    x_ang <- input$cls_x_angle %||% 30
+    pal_choice <- input$cls_palette %||% "Set1"
+    is_dark_bg <- identical(input[["cls_lay-bg_mode"]], "dark")
+    txt_col <- if (is_dark_bg) "#F8FAFC" else "#0F172A"
+    brk_col <- if (is_dark_bg) "#CBD5E1" else "#334155"
+    
+    # --------------------------------------------------------------------------
+    # MODE 1: FACETED REPLICATES + BOXPLOT/BAR + SIGNIFICANCE BRACKETS (Default)
+    # --------------------------------------------------------------------------
+    if (ptype == "rep_facet") {
+      sel_cls <- input$cls_selected_classes %||% head(st$Class_Group, min(6, nrow(st)))
+      sel_cls <- intersect(sel_cls, rownames(ca$log2_mat))
+      if (length(sel_cls) == 0) {
+        return(ggplot() + annotate("text", x = 0, y = 0, label = "Select one or more lipid / metabolite classes to display.", size = 4.8, color = "#475569") + theme_void())
+      }
+      
+      scale_mode <- input$cls_scale_mode %||% "log2"
+      src_mat <- switch(scale_mode, "log10" = ca$log10_mat, "raw" = ca$raw_mat, ca$log2_mat)
+      y_lbl <- switch(
+        scale_mode,
+        "log10" = sprintf("Log10 Class %s Peak Area", tools::toTitleCase(input$cls_agg_fun %||% "sum")),
+        "raw"   = sprintf("Raw Class %s Peak Area", tools::toTitleCase(input$cls_agg_fun %||% "sum")),
+        sprintf("Log2 Class %s Peak Area", tools::toTitleCase(input$cls_agg_fun %||% "sum"))
+      )
+      
+      bio_s <- ca$smeta
+      cnt_lookup <- setNames(st$Feature_Count, st$Class_Group)
+      panel_labels <- setNames(sprintf("%s (n=%d)", sel_cls, cnt_lookup[sel_cls]), sel_cls)
+      
+      long_df <- lapply(sel_cls, function(cl) {
+        tibble(
+          Class_Panel        = factor(panel_labels[[cl]], levels = unname(panel_labels)),
+          Custom_Sample_Name = bio_s$Custom_Sample_Name,
+          Group              = factor(bio_s$Contrast_Stratum),
+          Peak_Area          = as.numeric(src_mat[cl, bio_s$Custom_Sample_Name])
+        )
+      }) %>% bind_rows() %>% filter(!is.na(Peak_Area))
+      
+      req(nrow(long_df) > 0)
+      
+      summary_df <- long_df %>%
+        group_by(Class_Panel, Group) %>%
+        summarise(
+          n    = n(),
+          Mean = mean(Peak_Area, na.rm = TRUE),
+          SD   = ifelse(n() > 1, sd(Peak_Area, na.rm = TRUE), 0),
+          SEM  = ifelse(n() > 1, sd(Peak_Area, na.rm = TRUE) / sqrt(n()), 0),
+          .groups = "drop"
+        )
+      
+      geom_style <- input$cls_geom_style %||% "boxplot"
+      n_cols     <- max(1L, as.integer(input$cls_facet_ncol %||% 3))
+      use_raw    <- identical(scale_mode, "raw")
+      
+      p <- ggplot(long_df, aes(x = Group, y = Peak_Area, color = Group, fill = Group))
+      
+      if (geom_style %in% c("bar_sd", "bar_sem")) {
+        summary_df <- summary_df %>%
+          mutate(
+            err  = if (geom_style == "bar_sd") SD else SEM,
+            ymin = if (use_raw) pmax(0, Mean - err) else Mean - err,
+            ymax = Mean + err
+          )
+        p <- p +
+          geom_col(data = summary_df, aes(x = Group, y = Mean, fill = Group), alpha = 0.25, width = 0.58, linewidth = 0.7) +
+          geom_errorbar(data = summary_df, aes(x = Group, y = Mean, ymin = ymin, ymax = ymax, color = Group), width = 0.22, linewidth = 0.75)
+      } else if (geom_style == "boxplot") {
+        p <- p +
+          geom_boxplot(alpha = 0.22, width = 0.52, outlier.shape = NA, linewidth = 0.7)
+      } else {
+        p <- p +
+          geom_crossbar(data = summary_df, aes(x = Group, y = Mean, ymin = Mean, ymax = Mean, color = Group), width = 0.48, linewidth = 0.8)
+      }
+      
+      p <- p +
+        geom_jitter(width = 0.16, height = 0, size = pt_sz, alpha = 0.92, shape = 21, color = txt_col, stroke = 0.6) +
+        facet_wrap(~ Class_Panel, scales = if (isTRUE(input$cls_free_y)) "free_y" else "fixed", ncol = n_cols) +
+        labs(
+          title = sprintf("Replicate Class Pool Distribution Across %s", input$stat_contrast_mode %||% "Groups"),
+          subtitle = sprintf("Individual replicates shown (n = %d samples across %d groups | %s aggregation)", nrow(bio_s), nlevels(long_df$Group), input$cls_agg_fun %||% "sum"),
+          x = NULL,
+          y = y_lbl
+        )
+      
+      if (isTRUE(input$cls_show_stats) && nlevels(long_df$Group) >= 2) {
+        stat_meth <- input$cls_stat_method %||% "ttest"
+        disp_mode <- input$cls_stat_display %||% "stars"
+        only_sig  <- isTRUE(input$cls_only_sig)
+        grp_lvls  <- levels(long_df$Group)
+        
+        y_ranges <- long_df %>%
+          group_by(Class_Panel) %>%
+          summarise(
+            y_min = min(Peak_Area, na.rm = TRUE),
+            y_max = max(Peak_Area, na.rm = TRUE),
+            .groups = "drop"
+          ) %>%
+          left_join(
+            summary_df %>% group_by(Class_Panel) %>% summarise(err_max = max(Mean + SD, na.rm = TRUE), .groups = "drop"),
+            by = "Class_Panel"
+          ) %>%
+          mutate(
+            top_y = pmax(y_max, err_max, na.rm = TRUE),
+            span  = pmax(top_y - y_min, abs(top_y) * 0.15, 1e-6)
+          )
+        
+        if (stat_meth %in% c("anova", "kruskal")) {
+          global_rows <- lapply(levels(long_df$Class_Panel), function(cp) {
+            sub_d <- long_df %>% filter(Class_Panel == cp)
+            pval <- tryCatch({
+              if (stat_meth == "anova") summary(aov(Peak_Area ~ Group, data = sub_d))[[1]][["Pr(>F)"]][1]
+              else kruskal.test(Peak_Area ~ Group, data = sub_d)$p.value
+            }, error = function(e) NA_real_)
+            tibble(Class_Panel = factor(cp, levels = unname(panel_labels)), p_raw = pval)
+          }) %>% bind_rows() %>%
+            mutate(p_adj = p.adjust(p_raw, method = input$pval_adj %||% "BH")) %>%
+            left_join(y_ranges, by = "Class_Panel") %>%
+            mutate(
+              test_name = if (stat_meth == "anova") "ANOVA" else "Kruskal",
+              label = paste0(test_name, ": ", format_stat_badge(p_adj, disp_mode)),
+              y_pos = top_y + span * 0.12
+            )
+          
+          if (only_sig) global_rows <- global_rows %>% filter(!is.na(p_adj) & p_adj < (input$p_cutoff %||% 0.05))
+          if (nrow(global_rows) > 0) {
+            p <- p +
+              geom_text(
+                data = global_rows,
+                aes(x = (length(grp_lvls) + 1) / 2, y = y_pos, label = label),
+                inherit.aes = FALSE, fontface = "bold", size = 3.4, color = txt_col
+              ) +
+              scale_y_continuous(expand = expansion(mult = c(0.06, 0.22)))
+          }
+        } else {
+          pairs_idx <- combn(seq_along(grp_lvls), 2, simplify = FALSE)
+          if (length(pairs_idx) > 6) pairs_idx <- head(pairs_idx, 6)
+          
+          pw_list <- list()
+          for (cp in levels(long_df$Class_Panel)) {
+            sub_d <- long_df %>% filter(Class_Panel == cp)
+            for (pr in pairs_idx) {
+              g_a <- grp_lvls[pr[1]]; g_b <- grp_lvls[pr[2]]
+              va <- sub_d$Peak_Area[sub_d$Group == g_a]
+              vb <- sub_d$Peak_Area[sub_d$Group == g_b]
+              pval <- if (length(va) >= 2 && length(vb) >= 2) {
+                tryCatch({
+                  if (stat_meth == "ttest") t.test(va, vb)$p.value else wilcox.test(va, vb)$p.value
+                }, error = function(e) NA_real_)
+              } else NA_real_
+              pw_list[[length(pw_list) + 1]] <- tibble(
+                Class_Panel = factor(cp, levels = unname(panel_labels)),
+                x1 = pr[1], x2 = pr[2], xmid = (pr[1] + pr[2]) / 2,
+                p_raw = pval
+              )
+            }
+          }
+          pw_df <- bind_rows(pw_list) %>%
+            group_by(Class_Panel) %>%
+            mutate(p_adj = p.adjust(p_raw, method = input$pval_adj %||% "BH")) %>%
+            ungroup()
+          
+          if (only_sig) pw_df <- pw_df %>% filter(!is.na(p_adj) & p_adj < (input$p_cutoff %||% 0.05))
+          
+          if (nrow(pw_df) > 0) {
+            pw_df <- pw_df %>%
+              left_join(y_ranges, by = "Class_Panel") %>%
+              group_by(Class_Panel) %>%
+              mutate(
+                step_idx = row_number(),
+                y_bar    = top_y + span * (0.09 + 0.14 * (step_idx - 1)),
+                y_tick   = y_bar - span * 0.03,
+                y_lbl    = y_bar + span * 0.035,
+                label    = format_stat_badge(p_adj, disp_mode)
+              ) %>%
+              ungroup()
+            
+            max_tiers <- max(pw_df$step_idx, na.rm = TRUE)
+            p <- p +
+              geom_segment(data = pw_df, aes(x = x1, xend = x2, y = y_bar, yend = y_bar), inherit.aes = FALSE, color = brk_col, linewidth = 0.55) +
+              geom_segment(data = pw_df, aes(x = x1, xend = x1, y = y_tick, yend = y_bar), inherit.aes = FALSE, color = brk_col, linewidth = 0.55) +
+              geom_segment(data = pw_df, aes(x = x2, xend = x2, y = y_tick, yend = y_bar), inherit.aes = FALSE, color = brk_col, linewidth = 0.55) +
+              geom_text(data = pw_df, aes(x = xmid, y = y_lbl, label = label), inherit.aes = FALSE, fontface = "bold", size = 3.2, color = txt_col) +
+              scale_y_continuous(expand = expansion(mult = c(0.06, 0.12 + 0.13 * max_tiers)))
+          }
+        }
+      }
+      
+      if (isTRUE(input$cls_show_labels)) {
+        p <- p + geom_text_repel(aes(label = Custom_Sample_Name), size = 2.8, color = txt_col, max.overlaps = 30, show.legend = FALSE)
+      }
+      
+      if (identical(pal_choice, "Viridis")) {
+        p <- p + scale_color_viridis_d() + scale_fill_viridis_d()
+      } else if (identical(pal_choice, "Okabe-Ito")) {
+        okabe_cols <- c("#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#000000")
+        vals <- rep(okabe_cols, length.out = nlevels(long_df$Group))
+        p <- p + scale_color_manual(values = vals) + scale_fill_manual(values = vals)
+      } else {
+        p <- p + scale_color_brewer(palette = pal_choice) + scale_fill_brewer(palette = pal_choice)
+      }
+      return(apply_ggplot_layout(p, input, "cls_lay", x_angle = x_ang))
+    }
+    
+    # --------------------------------------------------------------------------
+    # MODE 2: CLASS LOG2FC DOT & RANGE PLOT
+    # --------------------------------------------------------------------------
+    if (ptype == "fc_forest") {
+      df_p <- st %>%
+        mutate(
+          Direction = case_when(
+            FDR < (input$p_cutoff %||% 0.05) & Log2_FC > 0 ~ "Enriched (Sig.)",
+            FDR < (input$p_cutoff %||% 0.05) & Log2_FC < 0 ~ "Depleted (Sig.)",
+            TRUE ~ "Not Significant"
+          ),
+          Class_Display = sprintf("%s (n=%d) %s", Class_Group, Feature_Count, Sig_Label)
+        ) %>%
+        arrange(Log2_FC) %>%
+        mutate(Class_Display = factor(Class_Display, levels = Class_Display))
+      
+      p <- ggplot(df_p, aes(x = Log2_FC, y = Class_Display, color = Direction)) +
+        geom_vline(xintercept = 0, linetype = "dashed", color = "#64748B", linewidth = 0.7) +
+        geom_segment(aes(x = 0, xend = Log2_FC, y = Class_Display, yend = Class_Display), linewidth = 1.1, alpha = 0.75) +
+        geom_point(aes(size = Feature_Count), alpha = 0.95) +
+        scale_color_manual(values = c("Enriched (Sig.)" = "#BE123C", "Depleted (Sig.)" = "#1D4ED8", "Not Significant" = "#94A3B8")) +
+        scale_size_continuous(range = c(pt_sz * 0.8, pt_sz * 2.1), name = "Features in Class") +
+        labs(
+          title = sprintf("Lipid / Metabolite Class Shifts: %s vs %s", input$grp_case, input$grp_ctrl),
+          subtitle = sprintf("Aggregated via %s peak area | * FDR < 0.05, ** < 0.01, *** < 0.001", input$cls_agg_fun),
+          x = sprintf("Class Log2 Fold Change (%s / %s)", input$grp_case, input$grp_ctrl),
+          y = NULL
+        )
+      return(apply_ggplot_layout(p, input, "cls_lay"))
+    }
+    
+    # --------------------------------------------------------------------------
+    # MODE 3: DIFFERENTIAL HIT COMPOSITION (UP / DOWN STACKED BAR)
+    # --------------------------------------------------------------------------
+    req(rv$stats_results)
+    lvl_col <- input$cls_level %||% "Chemical_Class"
+    df_hits <- rv$stats_results
+    if (!(lvl_col %in% colnames(df_hits))) {
+      df_hits <- bind_cols(df_hits, classify_chemical_feature(df_hits$Metabolite_Name))
+    }
+    if (isTRUE(input$cls_exclude_unk)) {
+      df_hits <- df_hits %>% filter(!(Chemical_Class %in% c("Unidentified / Unknown", "Unknown")))
+    }
+    comp_df <- df_hits %>%
+      count(Class_Group = .data[[lvl_col]], Status) %>%
+      group_by(Class_Group) %>%
+      mutate(Total = sum(n)) %>%
+      ungroup() %>%
+      arrange(Total) %>%
+      mutate(Class_Group = factor(Class_Group, levels = unique(Class_Group)))
+    
+    p <- ggplot(comp_df, aes(x = n, y = Class_Group, fill = Status)) +
+      geom_col(width = 0.72, alpha = 0.9) +
+      scale_fill_manual(values = c("Upregulated" = "#BE123C", "Downregulated" = "#1D4ED8", "Not Significant" = "#CBD5E1")) +
+      labs(
+        title = sprintf("Differential Feature Breakdown by Class (%s vs %s)", input$grp_case, input$grp_ctrl),
+        subtitle = sprintf("Count of Upregulated / Downregulated features at FDR < %.3g & |Log2FC| >= %.2f", input$p_cutoff, input$fc_cutoff),
+        x = "Number of Features",
+        y = NULL
+      )
+    apply_ggplot_layout(p, input, "cls_lay")
+  })
+  
+  output$class_group_plot <- renderPlot({
+    tryCatch(print(class_group_plot_obj()), error = function(e) {
+      plot.new(); text(0.5, 0.5, paste("Plot Error:", conditionMessage(e)), cex = 1.1, col = "#BE123C")
+    })
+  }, bg = "transparent")
+  
+  plotExportServer("export_class_plot", class_group_plot_obj, "shinyMZParseR_Class_Group_Plot",
+                   bg_reactive = reactive(resolve_bg_color(input, "cls_lay")))
+  
+  output$class_stats_dt <- renderDT({
+    ca <- class_analysis_res()
+    datatable(ca$stats, options = list(pageLength = 12, scrollX = TRUE), rownames = FALSE) %>%
+      formatSignif(columns = c("p_value", "FDR"), digits = 3)
+  })
+  
+  output$download_class_stats_csv <- downloadHandler(
+    filename = function() paste0("shinyMZParseR_Class_Stats_", Sys.Date(), ".csv"),
+    content = function(file) write.csv(class_analysis_res()$stats, file, row.names = FALSE)
+  )
+  
+  # ============================================================================
+  # PAGE 4 PLOT 3: GROUP REPLICATES & IN-PLOT STATISTICAL SIGNIFICANCE
+  # ============================================================================
   group_rep_plot_obj <- reactive({
     fd <- filtered_data()
     sc <- stats_filtered_cohort()
@@ -3035,7 +3694,7 @@ server <- function(input, output, session) {
                    bg_reactive = reactive(resolve_bg_color(input, "rep_lay")))
   
   # ============================================================================
-  # PAGE 4 PLOT 3: EXPRESSION HEATMAP
+  # PAGE 4 PLOT 4: EXPRESSION HEATMAP
   # ============================================================================
   hm_resolved_bg <- reactive({
     switch(input$hm_bg_mode %||% "white", "transparent" = "transparent", "slate" = "#F8FAFC", "#FFFFFF")
@@ -3136,7 +3795,7 @@ server <- function(input, output, session) {
                    is_pheatmap = TRUE, bg_reactive = hm_resolved_bg)
   
   # ============================================================================
-  # PAGE 4 PLOT 4: CORRELATION SCATTER
+  # PAGE 4 PLOT 5: CORRELATION SCATTER
   # ============================================================================
   output$corr_feature_selectors <- renderUI({
     fd <- filtered_data()
@@ -3261,206 +3920,213 @@ server <- function(input, output, session) {
       return()
     }
     
-    base_df <- rv$stats_results %||% filtered_data()$meta
-    req(base_df)
+    fd <- filtered_data()
     pinned <- input$manual_target_features
-    target_df <- if (!is.null(pinned) && length(pinned) > 0) {
-      base_df %>% filter(Metabolite_Name %in% pinned)
-    } else if ("Status" %in% colnames(base_df)) {
-      sig <- base_df %>% filter(Status != "Not Significant")
-      if (nrow(sig) > 0) sig else head(base_df, 20)
+    if (!is.null(rv$stats_results) && nrow(rv$stats_results) > 0) {
+      sig_df <- rv$stats_results %>% filter(Status != "Not Significant", !is.na(RawName))
+      if (nrow(sig_df) == 0) sig_df <- rv$stats_results %>% filter(!is.na(RawName))
+      target_df <- bind_rows(fd$meta %>% filter(Metabolite_Name %in% pinned), sig_df) %>%
+        distinct(Feature_ID, .keep_all = TRUE) %>%
+        slice_head(n = input$max_api_features)
     } else {
-      head(base_df, 20)
+      target_df <- bind_rows(fd$meta %>% filter(Metabolite_Name %in% pinned), fd$meta %>% filter(!is.na(RawName))) %>%
+        distinct(Feature_ID, .keep_all = TRUE) %>%
+        slice_head(n = input$max_api_features)
     }
-    target_df <- target_df %>%
-      mutate(Clean_Name = trimws(sub("^low score:\\s*", "", sub("\\s*\\[(POS|NEG)\\]$", "", Metabolite_Name), ignore.case = TRUE))) %>%
-      filter(!grepl("^Unknown_", Clean_Name)) %>%
-      head(input$max_api_features)
-    
     req(nrow(target_df) > 0)
-    cond_str <- input$study_condition %||% ""
     
-    withProgress(message = "Batch-querying LIPID MAPS, KEGG, PubChem & ChEBI...", value = 0.25, {
-      met_resolved <- batch_resolve_metabolites(target_df$Clean_Name, target_df$InChIKey)
+    withProgress(message = "Concurrently querying LIPID MAPS, KEGG, Reactome, STRING & MyVariant...", value = 0.2, {
+      met_res_list <- batch_resolve_metabolites(target_df$RawName, target_df$InChIKey)
+      incProgress(0.45, detail = "Assembling Table 1 & batch-querying gene/SNP APIs...")
       
       t1_list <- vector("list", nrow(target_df))
-      gene_to_met <- list()
+      gene_to_mets <- list()
+      all_genes <- character(0)
       
       for (i in seq_len(nrow(target_df))) {
-        info <- met_resolved[[i]]
-        raw_lbl <- target_df$Metabolite_Name[i]
-        enz_str <- if (length(info$enzymes) > 0) paste(info$enzymes, collapse = ", ") else "Not found in API"
+        row_m <- target_df[i, ]
+        m_api <- met_res_list[[i]]
+        l2fc_val <- if ("Log2_FC" %in% colnames(row_m)) row_m$Log2_FC else NA_real_
+        fdr_val  <- if ("FDR" %in% colnames(row_m)) row_m$FDR else NA_real_
         
         t1_list[[i]] <- tibble(
-          Ion_Mode               = target_df$Ion_Mode[i],
-          Database               = target_df$Database[i],
-          Metabolite_Lipid       = raw_lbl,
-          ID_Confidence_Level    = target_df$ID_Confidence_Level[i],
-          LIPIDMAPS_LMSD_ID      = info$lm_id,
-          External_DB_ID         = info$ext_id,
-          HMDB_ID                = info$hmdb_id,
-          ChEBI_ID               = info$chebi_id,
-          KEGG_LIPIDMAPS_Pathway = info$pathway,
-          Regulating_Enzymes     = enz_str,
-          Log2_FC                = if ("Log2_FC" %in% colnames(target_df)) target_df$Log2_FC[i] else 0.0,
-          Status                 = if ("Status" %in% colnames(target_df)) target_df$Status[i] else "Selected"
+          Metabolite_Name     = row_m$Metabolite_Name,
+          Ion_Mode            = row_m$Ion_Mode,
+          LIPID_MAPS_ID       = m_api$lm_id,
+          External_DB_ID      = m_api$ext_id,
+          HMDB_ID             = m_api$hmdb_id,
+          ChEBI_ID            = m_api$chebi_id,
+          Log2_FC             = l2fc_val,
+          FDR                 = fdr_val,
+          Associated_Pathways = m_api$pathway,
+          Regulating_Genes    = if (length(m_api$enzymes) > 0) paste(m_api$enzymes, collapse = ", ") else "None found in API"
         )
         
-        for (g in info$enzymes) {
-          if (is.null(gene_to_met[[g]])) gene_to_met[[g]] <- raw_lbl
-        }
-      }
-      
-      rv$table1 <- bind_rows(t1_list)
-      unique_genes <- names(gene_to_met)
-      
-      incProgress(0.45, message = sprintf("Batch-querying %d genes across LMPD, UniProt, Reactome, STRING & dbSNP...", length(unique_genes)))
-      
-      if (length(unique_genes) > 0) {
-        gene_resolved <- batch_resolve_genes(unique_genes, cond_str)
-        t2_list <- vector("list", length(unique_genes))
-        t3_list <- vector("list", length(unique_genes))
-        
-        for (idx in seq_along(unique_genes)) {
-          g <- unique_genes[idx]
-          gr <- gene_resolved[[g]]
-          linked_m <- gene_to_met[[g]]
-          
-          t2_list[[idx]] <- tibble(
-            Enzyme_Protein       = g,
-            Gene_Symbol          = gr$pref_name,
-            LIPIDMAPS_LMP_ID     = gr$lmp_id,
-            UniProt_ID           = gr$up_id,
-            Reactome_Pathways    = gr$reactome,
-            STRING_ID            = gr$str_id,
-            STRING_Top_Score     = gr$top_score,
-            Disease_Lit_Score    = gr$lit_score,
-            PubMed_Citations     = gr$pmids,
-            Biochemical_Function = ifelse(gr$lmp_name != "Not in LMPD", gr$lmp_name, gr$annot),
-            Linked_Metabolite    = linked_m
-          )
-          
-          if (nrow(gr$snp_df) > 0) {
-            t3_list[[idx]] <- gr$snp_df %>%
-              mutate(
-                Gene_Symbol       = gr$symbol,
-                Entrez_ID         = gr$entrez,
-                Ensembl_ID        = gr$ens_id,
-                Cytogenetic_Locus = gr$locus,
-                Linked_Metabolite = linked_m
-              ) %>%
-              select(Gene_Symbol, Entrez_ID, Ensembl_ID, Cytogenetic_Locus, rsID, Genomic_Pos_hg19, Consequence, CADD_Phred, ClinVar_Significance, Linked_Metabolite)
-          } else {
-            t3_list[[idx]] <- tibble(
-              Gene_Symbol = gr$symbol, Entrez_ID = gr$entrez, Ensembl_ID = gr$ens_id, Cytogenetic_Locus = gr$locus,
-              rsID = "None returned in API", Genomic_Pos_hg19 = "N/A", Consequence = "N/A", CADD_Phred = NA_real_, ClinVar_Significance = "N/A",
-              Linked_Metabolite = linked_m
-            )
+        if (length(m_api$enzymes) > 0) {
+          all_genes <- unique(c(all_genes, m_api$enzymes))
+          for (g in m_api$enzymes) {
+            gene_to_mets[[g]] <- unique(c(gene_to_mets[[g]], row_m$Metabolite_Name))
           }
         }
-        rv$table2 <- bind_rows(t2_list)
-        rv$table3 <- bind_rows(t3_list)
-      } else {
-        rv$table2 <- tibble(Status = "No human regulating enzymes mapped from KEGG pathways for the selected metabolites.")
-        rv$table3 <- tibble(Status = "No regulating genes available to query dbSNP / MyVariant.info.")
       }
+      rv$table1 <- bind_rows(t1_list)
+      
+      if (length(all_genes) == 0) {
+        rv$table2 <- tibble(Message = "No enzyme-gene links returned from KEGG for the selected metabolites.")
+        rv$table3 <- tibble(Message = "No regulating genes available for variant lookup.")
+        return()
+      }
+      
+      gene_info_map <- batch_resolve_genes(all_genes, input$study_condition)
+      incProgress(0.3, detail = "Finalizing protein & variant tables...")
+      
+      t2_list <- list()
+      t3_list <- list()
+      for (g in names(gene_info_map)) {
+        gi <- gene_info_map[[g]]
+        linked_mets <- paste(gene_to_mets[[g]], collapse = "; ")
+        t2_list[[length(t2_list) + 1]] <- tibble(
+          Gene_Symbol           = gi$symbol,
+          LMPD_Protein_ID       = gi$lmp_id,
+          LMPD_Protein_Name     = gi$lmp_name,
+          UniProt_ID            = gi$up_id,
+          STRING_ID             = gi$str_id,
+          Top_STRING_Score      = gi$top_score,
+          Linked_Metabolites    = linked_mets,
+          Reactome_Pathways     = gi$reactome,
+          Disease_Context       = ifelse(nzchar(trimws(input$study_condition)), input$study_condition, "Not specified"),
+          Literature_Score      = gi$lit_score,
+          PubMed_Evidence_PMIDs = gi$pmids
+        )
+        
+        if (nrow(gi$snp_df) > 0) {
+          t3_list[[length(t3_list) + 1]] <- gi$snp_df %>%
+            mutate(
+              Gene_Symbol      = gi$symbol,
+              Entrez_ID        = gi$entrez,
+              Ensembl_ID       = gi$ens_id,
+              Cytogenetic_Band = gi$locus,
+              Linked_Pathways  = gi$reactome
+            ) %>%
+            select(Gene_Symbol, Entrez_ID, Ensembl_ID, Cytogenetic_Band, rsID, Genomic_Pos_hg19, Consequence, CADD_Phred, ClinVar_Significance, Linked_Pathways)
+        } else {
+          t3_list[[length(t3_list) + 1]] <- tibble(
+            Gene_Symbol = gi$symbol, Entrez_ID = gi$entrez, Ensembl_ID = gi$ens_id,
+            Cytogenetic_Band = gi$locus, rsID = "None found in API", Genomic_Pos_hg19 = "N/A",
+            Consequence = "N/A", CADD_Phred = NA_real_, ClinVar_Significance = "N/A", Linked_Pathways = gi$reactome
+          )
+        }
+      }
+      rv$table2 <- bind_rows(t2_list)
+      rv$table3 <- bind_rows(t3_list)
     })
-    
-    all_net_labels <- unique(c(
-      rv$table1$Metabolite_Lipid,
-      rv$table1$KEGG_LIPIDMAPS_Pathway,
-      if ("Gene_Symbol" %in% colnames(rv$table2)) rv$table2$Gene_Symbol else character(0)
-    ))
-    all_net_labels <- all_net_labels[all_net_labels != "Not found in API"]
-    updateSelectizeInput(session, "net_highlight_nodes", choices = all_net_labels, server = TRUE)
-    
-    showNotification(
-      sprintf("Concurrent query complete: %d metabolites, %d proteins, %d gene-SNP rows.",
-              nrow(rv$table1), nrow(rv$table2), nrow(rv$table3)),
-      type = "message"
-    )
+    showNotification(sprintf("Concurrently mapped %d metabolites, %d proteins, and %d variants.", nrow(rv$table1), nrow(rv$table2), nrow(rv$table3)), type = "message")
   })
   
   output$table1_dt <- renderDT({ req(nrow(rv$table1) > 0); datatable(rv$table1, options = list(pageLength = 10, scrollX = TRUE), rownames = FALSE) })
   output$table2_dt <- renderDT({ req(nrow(rv$table2) > 0); datatable(rv$table2, options = list(pageLength = 10, scrollX = TRUE), rownames = FALSE) })
   output$table3_dt <- renderDT({ req(nrow(rv$table3) > 0); datatable(rv$table3, options = list(pageLength = 10, scrollX = TRUE), rownames = FALSE) })
   
-  output$download_t1_csv <- downloadHandler(filename = function() "shinyMZParseR_Table1_Metabolites_Pathways.csv", content = function(f) write.csv(rv$table1, f, row.names = FALSE))
-  output$download_t2_csv <- downloadHandler(filename = function() "shinyMZParseR_Table2_Proteins_LMPD_Reactome_STRING.csv", content = function(f) write.csv(rv$table2, f, row.names = FALSE))
-  output$download_t3_csv <- downloadHandler(filename = function() "shinyMZParseR_Table3_Genes_SNPs.csv", content = function(f) write.csv(rv$table3, f, row.names = FALSE))
+  output$download_t1_csv <- downloadHandler(filename = function() "Table1_Metabolites_LIPIDMAPS.csv", content = function(f) write.csv(rv$table1, f, row.names = FALSE))
+  output$download_t2_csv <- downloadHandler(filename = function() "Table2_Proteins_LMPD_Reactome_STRING.csv", content = function(f) write.csv(rv$table2, f, row.names = FALSE))
+  output$download_t3_csv <- downloadHandler(filename = function() "Table3_Genes_SNPs_dbSNP.csv", content = function(f) write.csv(rv$table3, f, row.names = FALSE))
   
   # ============================================================================
-  # PAGE 6 PLOT: 3-LAYER MULTI-OMICS NETWORK
+  # PAGE 6: 3-LAYER NETWORK VISUALIZATION
   # ============================================================================
-  multiomics_ggplot_obj <- reactive({
+  network_elements <- reactive({
     req(nrow(rv$table1) > 0, nrow(rv$table2) > 0, "Gene_Symbol" %in% colnames(rv$table2))
-    t1 <- rv$table1 %>% filter(KEGG_LIPIDMAPS_Pathway != "Not found in API")
-    t2 <- rv$table2 %>% filter(is.na(STRING_Top_Score) | STRING_Top_Score >= input$net_min_conf)
-    req(nrow(t1) > 0, nrow(t2) > 0)
+    t1 <- rv$table1
+    t2 <- rv$table2 %>% filter(is.na(Top_STRING_Score) | Top_STRING_Score >= input$net_min_conf)
+    req(nrow(t2) > 0)
+    
+    nodes_list <- list(); edges_list <- list()
+    mets <- unique(head(t1$Metabolite_Name, 12))
+    for (m in mets) nodes_list[[m]] <- tibble(id = m, label = m, layer = 1, type = "Metabolite")
+    
+    pws <- unique(unlist(lapply(head(t2$Reactome_Pathways, 12), function(x) {
+      if (x %in% c("Not found in API", "N/A")) return(character(0))
+      trimws(strsplit(x, ";")[[1]][1])
+    })))
+    pws <- head(pws[nzchar(pws)], 8)
+    if (length(pws) == 0) pws <- "Lipid & Small Molecule Metabolism"
+    for (pw in pws) nodes_list[[pw]] <- tibble(id = pw, label = stringr::str_wrap(pw, 26), layer = 2, type = "Pathway")
+    
+    genes <- unique(head(t2$Gene_Symbol, 12))
+    for (g in genes) nodes_list[[g]] <- tibble(id = g, label = g, layer = 3, type = "Gene")
+    
+    for (i in seq_len(nrow(t2))) {
+      g <- t2$Gene_Symbol[i]
+      if (!(g %in% genes)) next
+      lmets <- intersect(trimws(strsplit(t2$Linked_Metabolites[i], ";")[[1]]), mets)
+      pw1 <- trimws(strsplit(t2$Reactome_Pathways[i], ";")[[1]][1])
+      if (!(pw1 %in% pws)) pw1 <- pws[1]
+      for (m in lmets) edges_list[[length(edges_list) + 1]] <- tibble(from = m, to = pw1)
+      edges_list[[length(edges_list) + 1]] <- tibble(from = pw1, to = g)
+    }
+    
+    nodes_df <- bind_rows(nodes_list) %>%
+      group_by(layer) %>%
+      mutate(y = seq(from = 1, to = -1, length.out = n()), x = layer) %>%
+      ungroup()
+    edges_df <- bind_rows(edges_list) %>%
+      distinct() %>%
+      left_join(nodes_df %>% select(id, x, y), by = c("from" = "id")) %>%
+      left_join(nodes_df %>% select(id, xend = x, yend = y), by = c("to" = "id"))
+    
+    list(nodes = nodes_df, edges = edges_df)
+  })
+  
+  observe({
+    ne <- tryCatch(network_elements(), error = function(e) NULL)
+    req(ne)
+    updateSelectizeInput(session, "net_highlight_nodes", choices = ne$nodes$id, server = TRUE)
+  })
+  
+  multiomics_ggplot_obj <- reactive({
+    ne <- network_elements()
+    nodes_df <- ne$nodes
+    edges_df <- ne$edges
     
     col_met    <- input$net_col_met %||% "#BE123C"
     col_path   <- input$net_col_path %||% "#B45309"
     col_gene   <- input$net_col_gene %||% "#15803D"
     col_edge   <- input$net_col_edge %||% "#CBD5E1"
+    node_sz    <- input$net_node_scale %||% 28
+    edge_w     <- input$net_edge_width %||% 0.8
+    lbl_fs     <- input$net_lbl_font %||% 3.4
     x_pad      <- input$net_x_pad %||% 1.55
     is_dark_bg <- identical(input[["net_lay-bg_mode"]], "dark")
     txt_col    <- if (is_dark_bg) "#F8FAFC" else "#0F172A"
     
-    mets <- t1 %>% distinct(Metabolite_Lipid, Log2_FC, Status) %>%
-      mutate(id = paste0("MET::", Metabolite_Lipid), layer = -1.0,
-             y = if (n() > 1) seq(0.86, -0.86, length.out = n()) else 0)
-    
-    paths <- t1 %>% distinct(KEGG_LIPIDMAPS_Pathway) %>%
-      mutate(id = paste0("PATH::", KEGG_LIPIDMAPS_Pathway), layer = 0.0,
-             y = if (n() > 1) seq(0.86, -0.86, length.out = n()) else 0)
-    
-    genes <- t2 %>% distinct(Gene_Symbol, STRING_Top_Score, Disease_Lit_Score, PubMed_Citations) %>%
-      mutate(id = paste0("GENE::", Gene_Symbol), layer = 1.0,
-             y = if (n() > 1) seq(0.86, -0.86, length.out = n()) else 0)
-    
-    nodes <- bind_rows(
-      mets %>% transmute(id, label = Metabolite_Lipid, x = layer, y, Category = "Differential Lipid / Metabolite"),
-      paths %>% transmute(id, label = KEGG_LIPIDMAPS_Pathway, x = layer, y, Category = "Metabolic Pathway"),
-      genes %>% transmute(id, label = Gene_Symbol, x = layer, y, Category = "Regulating Enzyme / Gene")
-    )
-    
-    t2_linked <- t2 %>% inner_join(t1 %>% select(Linked_Metabolite = Metabolite_Lipid, KEGG_LIPIDMAPS_Pathway), by = "Linked_Metabolite")
-    e1 <- t1 %>% distinct(from = paste0("MET::", Metabolite_Lipid), to = paste0("PATH::", KEGG_LIPIDMAPS_Pathway))
-    e2 <- t2_linked %>% distinct(from = paste0("PATH::", KEGG_LIPIDMAPS_Pathway), to = paste0("GENE::", Gene_Symbol))
-    edges <- bind_rows(e1, e2) %>%
-      inner_join(nodes %>% select(from = id, x0 = x, y0 = y), by = "from") %>%
-      inner_join(nodes %>% select(to = id, x1 = x, y1 = y), by = "to")
-    
-    lbl_fs  <- input$net_lbl_font %||% 3.4
-    node_sz <- (input$net_node_scale %||% 28) / 4.5
-    edge_w  <- input$net_edge_width %||% 0.8
+    hl_nodes <- input$net_highlight_nodes %||% character(0)
+    hl_df    <- nodes_df %>% filter(id %in% hl_nodes)
     
     p <- ggplot() +
-      geom_segment(data = edges, aes(x = x0, y = y0, xend = x1, yend = y1), color = col_edge, linewidth = edge_w) +
-      geom_point(data = nodes, aes(x = x, y = y, fill = Category), shape = 21, size = node_sz, color = txt_col, stroke = 1) +
-      geom_text(data = nodes %>% filter(x == -1), aes(x = x - 0.05, y = y, label = label), hjust = 1, size = lbl_fs, color = txt_col) +
-      geom_text(data = nodes %>% filter(x == 0),  aes(x = x, y = y + 0.045, label = label), hjust = 0.5, size = lbl_fs, fontface = "bold", color = txt_col) +
-      geom_text(data = nodes %>% filter(x == 1),  aes(x = x + 0.05, y = y, label = label), hjust = 0, size = lbl_fs, color = txt_col) +
-      scale_fill_manual(values = c("Differential Lipid / Metabolite" = col_met, "Metabolic Pathway" = col_path, "Regulating Enzyme / Gene" = col_gene)) +
-      xlim(-x_pad, x_pad) + ylim(-1.08, 1.12) +
+      geom_segment(data = edges_df, aes(x = x, y = y, xend = xend, yend = yend), color = col_edge, linewidth = edge_w) +
+      geom_point(data = nodes_df, aes(x = x, y = y, fill = type), shape = 21, size = node_sz, color = "#FFFFFF", stroke = 1.6) +
+      geom_text(data = nodes_df %>% filter(layer == 1), aes(x = x - 0.14, y = y, label = label), hjust = 1, size = lbl_fs, fontface = "bold", color = txt_col) +
+      geom_text(data = nodes_df %>% filter(layer == 2), aes(x = x, y = y + 0.14, label = label), hjust = 0.5, size = lbl_fs * 0.92, fontface = "bold", color = txt_col) +
+      geom_text(data = nodes_df %>% filter(layer == 3), aes(x = x + 0.14, y = y, label = label), hjust = 0, size = lbl_fs, fontface = "bold", color = txt_col) +
+      scale_fill_manual(values = c("Metabolite" = col_met, "Pathway" = col_path, "Gene" = col_gene), name = "Biological Layer") +
+      xlim(1 - (x_pad - 1), 3 + (x_pad - 1)) + ylim(-1.25, 1.32) +
       labs(
-        title = "shinyMZParseR Regulatory Topology: Lipids / Metabolites -> Pathways -> Regulating Enzymes",
-        subtitle = sprintf("%d metabolites | %d pathways | %d regulating genes", nrow(mets), nrow(paths), nrow(genes))
+        title = sprintf("Multi-Omics Regulatory Architecture: %s (%s)",
+                        ifelse(nzchar(input$study_condition), input$study_condition, "Phenotype"),
+                        input$study_tissue)
       )
     
     if (isTRUE(input$net_show_layer_headers)) {
       hdr_df <- tibble(
-        x = c(-1, 0, 1),
-        y = c(1.02, 1.02, 1.02),
-        lbl = c("Metabolites / Lipids", "Metabolic Pathways", "Regulating Enzymes")
+        x = c(1, 2, 3),
+        y = c(1.22, 1.22, 1.22),
+        lbl = c("1. Metabolites / Lipids", "2. Reactome Pathways", "3. Regulating Enzymes")
       )
-      p <- p + geom_text(data = hdr_df, aes(x = x, y = y, label = lbl), fontface = "bold", size = lbl_fs + 0.6, color = txt_col)
+      p <- p + geom_text(data = hdr_df, aes(x = x, y = y, label = lbl), size = lbl_fs + 0.5, fontface = "bold", color = txt_col)
     }
     
-    hl_n <- input$net_highlight_nodes %||% character(0)
-    hl_nodes <- nodes %>% filter(label %in% hl_n)
-    if (nrow(hl_nodes) > 0) {
-      p <- p + geom_point(data = hl_nodes, aes(x = x, y = y), shape = 21, size = node_sz + 3.4, stroke = 2.0, fill = NA, color = "#F59E0B")
+    if (nrow(hl_df) > 0) {
+      p <- p + geom_point(data = hl_df, aes(x = x, y = y), shape = 21, size = node_sz + 5, fill = NA, color = "#F59E0B", stroke = 2.4)
     }
     apply_ggplot_layout(p, input, "net_lay", is_network = TRUE)
   })
@@ -3478,86 +4144,72 @@ server <- function(input, output, session) {
                    bg_reactive = reactive(resolve_bg_color(input, "net_lay")))
   
   output$multiomics_visnet <- renderVisNetwork({
-    req(nrow(rv$table1) > 0, nrow(rv$table2) > 0, "Gene_Symbol" %in% colnames(rv$table2))
-    t1 <- rv$table1 %>% filter(KEGG_LIPIDMAPS_Pathway != "Not found in API")
-    t2 <- rv$table2 %>% filter(is.na(STRING_Top_Score) | STRING_Top_Score >= input$net_min_conf)
-    req(nrow(t1) > 0, nrow(t2) > 0)
-    
-    n_met <- t1 %>% distinct(Metabolite_Lipid, Log2_FC) %>%
-      transmute(id = paste0("MET::", Metabolite_Lipid), label = Metabolite_Lipid, group = "Lipid/Metabolite",
-                color = ifelse(Log2_FC > 0, input$net_col_met %||% "#BE123C", "#1D4ED8"))
-    n_pth <- t1 %>% distinct(KEGG_LIPIDMAPS_Pathway) %>%
-      transmute(id = paste0("PATH::", KEGG_LIPIDMAPS_Pathway), label = KEGG_LIPIDMAPS_Pathway, group = "Pathway", color = input$net_col_path %||% "#B45309")
-    n_gen <- t2 %>% distinct(Gene_Symbol) %>%
-      transmute(id = paste0("GENE::", Gene_Symbol), label = Gene_Symbol, group = "Enzyme/Gene", color = input$net_col_gene %||% "#15803D")
-    
-    t2_linked <- t2 %>% inner_join(t1 %>% select(Linked_Metabolite = Metabolite_Lipid, KEGG_LIPIDMAPS_Pathway), by = "Linked_Metabolite")
-    nodes <- bind_rows(n_met, n_pth, n_gen) %>% distinct(id, .keep_all = TRUE)
-    edges <- bind_rows(
-      t1 %>% transmute(from = paste0("MET::", Metabolite_Lipid), to = paste0("PATH::", KEGG_LIPIDMAPS_Pathway)),
-      t2_linked %>% transmute(from = paste0("PATH::", KEGG_LIPIDMAPS_Pathway), to = paste0("GENE::", Gene_Symbol))
-    ) %>% distinct()
-    
-    visNetwork(nodes, edges) %>%
+    ne <- network_elements()
+    vn_nodes <- ne$nodes %>%
+      mutate(
+        group = type,
+        color = case_when(type == "Metabolite" ~ "#BE123C", type == "Pathway" ~ "#B45309", TRUE ~ "#15803D"),
+        font.color = if (is_dark_mode()) "#F8FAFC" else "#0F172A"
+      )
+    visNetwork(vn_nodes, ne$edges) %>%
+      visEdges(arrows = "to", smooth = TRUE) %>%
       visOptions(highlightNearest = TRUE, nodesIdSelection = TRUE) %>%
-      visLayout(hierarchical = list(enabled = TRUE, direction = "LR", sortMethod = "directed"))
+      visLayout(randomSeed = 42)
   })
   
   # ============================================================================
-  # PAGE 7: 3-AGENT HIERARCHICAL LLM SYNTHESIS
+  # PAGE 7: 3-AGENT LITERATURE & MULTI-OMICS SYNTHESIS
   # ============================================================================
   observeEvent(input$run_llm_btn, {
     req(nrow(rv$table1) > 0)
-    model_id <- if (input$llm_version == "Custom Model ID...") trimws(input$llm_custom_model) else input$llm_version
-    req(nzchar(model_id))
+    chosen_model <- if (nzchar(trimws(input$llm_custom_model))) trimws(input$llm_custom_model) else input$llm_version
     
-    t1_txt <- paste(capture.output(print(as.data.frame(head(rv$table1, 20)))), collapse = "\n")
-    t2_txt <- if (nrow(rv$table2) > 0) paste(capture.output(print(as.data.frame(head(rv$table2, 20)))), collapse = "\n") else "No proteins returned by live APIs."
-    t3_txt <- if (nrow(rv$table3) > 0) paste(capture.output(print(as.data.frame(head(rv$table3, 25)))), collapse = "\n") else "No gene/SNP records returned by live APIs."
-    
-    ctx <- sprintf("- Condition: %s\n- Organism: %s\n- Tissue/Matrix: %s\n- Comparison: %s vs %s\n- Notes: %s",
-                   input$study_condition, input$study_organism, input$study_tissue, input$grp_case, input$grp_ctrl, input$study_notes)
-    
-    tryCatch({
-      withProgress(message = "Executing 3-Agent Multi-Omics Consortium...", value = 0.2, {
-        p1 <- sprintf("You are Agent 1: Lipidomics & Clinical Metabolomics Specialist.\nStudy Context:\n%s\nTable 1 (Metabolites/Lipids & LIPID MAPS/KEGG Pathways):\n%s\nAnalyze lipid/metabolite Peak Area shifts, acyl-chain remodeling, subgroup/sex-specific effects if applicable, and evaluate peer-reviewed literature support (citing PMIDs where established) using Markdown tables and concise bullets.", ctx, t1_txt)
-        a1 <- call_selected_llm(input$llm_provider, model_id, input$llm_api_key, p1)
-        incProgress(0.35, detail = "Agent 2: Enzymology, Reactome & Genetic Variants...")
+    withProgress(message = sprintf("Executing 3-Agent Consortium via %s (%s)...", input$llm_provider, chosen_model), value = 0.15, {
+      tryCatch({
+        t1_json <- toJSON(head(rv$table1, 15), auto_unbox = TRUE)
+        t2_json <- toJSON(head(rv$table2, 15), auto_unbox = TRUE)
+        t3_json <- toJSON(head(rv$table3, 20), auto_unbox = TRUE)
+        ctx <- sprintf("Condition: %s | Tissue/Biofluid: %s | Organism: %s | Notes: %s",
+                       input$study_condition, input$study_tissue, input$study_organism, input$study_notes)
         
-        p2 <- sprintf("You are Agent 2: Metabolic Enzymology, Reactome & Pharmacogenomics Specialist.\nStudy Context:\n%s\nTable 2 (Proteins, LIPID MAPS LMPD, Reactome Pathways, STRING & PubMed):\n%s\nTable 3 (Genes & dbSNP / ClinVar / CADD Variants):\n%s\nExplain how dysregulation or genetic variation (SNPs/rsIDs) in these mapped enzymes accounts for the Log2FC Peak Area shifts and summarize literature links to the condition.", ctx, t2_txt, t3_txt)
-        a2 <- call_selected_llm(input$llm_provider, model_id, input$llm_api_key, p2)
-        incProgress(0.35, detail = "Agent 3: Chief Multi-Omics Synthesis...")
+        p1 <- sprintf("You are Agent 1 (Senior LC-MS Lipidomics & Clinical Metabolomics Scientist). Analyze ONLY the structured JSON data below. Do NOT fabricate IDs, fold changes, or PMIDs.\nContext: %s\nTable 1 (Metabolites/Lipids): %s\nProvide a rigorous mechanistic interpretation of the altered lipids/metabolites (including LIPID MAPS classes, saturation/chain-length shifts, and biofluid relevance).", ctx, t1_json)
+        a1 <- call_selected_llm(input$llm_provider, chosen_model, input$llm_api_key, p1)
+        incProgress(0.35, detail = "Agent 2 analyzing LMPD enzymes, Reactome & SNPs...")
         
-        p3 <- sprintf("You are Agent 3: Chief Multi-Omics Integration Lead. Synthesize Agent 1 and Agent 2 into a cohesive report with an ASCII Pathway Map ([Differential Lipids/Metabolites] <-> [LIPID MAPS/KEGG/Reactome Pathways] <-> [Regulating Enzymes/Genes & SNPs] <-> [Phenotype]) and a Literature Concordance Table.\nAgent 1:\n%s\nAgent 2:\n%s", a1, a2)
-        a3 <- call_selected_llm(input$llm_provider, model_id, input$llm_api_key, p3)
+        p2 <- sprintf("You are Agent 2 (Molecular Enzymologist & Statistical Geneticist). Analyze ONLY the structured JSON data below.\nContext: %s\nTable 2 (LMPD/UniProt Proteins, Reactome, STRING, PubMed): %s\nTable 3 (Genes & dbSNP Variants): %s\nExplain how the regulating enzymes, Reactome pathways, and dbSNP variants govern the metabolite/lipid changes.", ctx, t2_json, t3_json)
+        a2 <- call_selected_llm(input$llm_provider, chosen_model, input$llm_api_key, p2)
+        incProgress(0.35, detail = "Agent 3 synthesizing final manuscript report...")
         
-        rv$llm_out <- list(agent1 = a1, agent2 = a2, agent3 = a3)
+        p3 <- sprintf("You are Agent 3 (Principal Investigator & Systems Biologist). Synthesize Agent 1 and Agent 2 into a cohesive, publication-grade multi-omics mechanistic model with testable wet-lab validation hypotheses.\nContext: %s\n--- AGENT 1 ---\n%s\n--- AGENT 2 ---\n%s", ctx, a1, a2)
+        a3 <- call_selected_llm(input$llm_provider, chosen_model, input$llm_api_key, p3)
+        
+        rv$llm_out <- list(a1 = a1, a2 = a2, a3 = a3, model_used = paste(input$llm_provider, "-", chosen_model))
+        showNotification("3-Agent Synthesis complete.", type = "message")
+      }, error = function(e) {
+        showNotification(paste("LLM Error:", e$message), type = "error", duration = 12)
       })
-      showNotification("3-Agent Synthesis completed!", type = "message")
-    }, error = function(e) showNotification(paste("Notice:", e$message), type = "warning", duration = 10))
+    })
   })
   
-  render_safe_md <- function(txt) {
-    tryCatch(
-      shiny::markdown(txt),
-      error = function(e) tags$pre(style = "white-space: pre-wrap; font-family: inherit;", txt)
+  output$agent1_md <- renderUI({ req(rv$llm_out$a1); markdown(rv$llm_out$a1) })
+  output$agent2_md <- renderUI({ req(rv$llm_out$a2); markdown(rv$llm_out$a2) })
+  output$agent3_md <- renderUI({ req(rv$llm_out$a3); markdown(rv$llm_out$a3) })
+  
+  full_markdown_report <- reactive({
+    req(rv$llm_out$a3)
+    paste0(
+      "# shinyMZParseR Multi-Omics & Lipidomics Report\n",
+      "**Model:** ", rv$llm_out$model_used, " | **Condition:** ", input$study_condition, " | **Matrix:** ", input$study_tissue, "\n\n",
+      "## 1. Lipidomics & Metabolite Findings (Agent 1)\n", rv$llm_out$a1, "\n\n",
+      "## 2. Enzymology, Reactome & Genetic Variants (Agent 2)\n", rv$llm_out$a2, "\n\n",
+      "## 3. Integrated Mechanistic Synthesis (Agent 3)\n", rv$llm_out$a3
     )
-  }
-  
-  output$agent1_md <- renderUI({ render_safe_md(rv$llm_out$agent1 %||% "_Run synthesis above to generate Agent 1 analysis._") })
-  output$agent2_md <- renderUI({ render_safe_md(rv$llm_out$agent2 %||% "_Run synthesis above to generate Agent 2 analysis._") })
-  output$agent3_md <- renderUI({ render_safe_md(rv$llm_out$agent3 %||% "_Run synthesis above to generate Agent 3 synthesis._") })
-  
-  build_full_report <- reactive({
-    a3 <- rv$llm_out$agent3 %||% "_3-Agent LLM synthesis not executed yet._"
-    sprintf("# shinyMZParseR - LC-MS mzTab-M Multi-Omics Integration Report\n\n## Study & Cohort Context\n- **Condition:** %s\n- **Matrix / Tissue:** %s\n- **Organism:** %s\n- **Comparison:** %s vs %s\n- **Notes:** %s\n\n---\n\n## Integrated Multi-Omics & Literature Synthesis\n%s\n",
-            input$study_condition, input$study_tissue, input$study_organism, input$grp_case %||% "Case", input$grp_ctrl %||% "Control", input$study_notes, a3)
   })
   
-  output$full_report_md <- renderUI({ render_safe_md(build_full_report()) })
+  output$full_report_md <- renderUI({ req(full_markdown_report()); markdown(full_markdown_report()) })
   output$download_report_btn <- downloadHandler(
-    filename = function() "shinyMZParseR_MultiOmics_Report.md",
-    content = function(file) writeLines(build_full_report(), file)
+    filename = function() paste0("shinyMZParseR_Report_", Sys.Date(), ".md"),
+    content = function(file) writeLines(full_markdown_report(), file)
   )
 }
 
